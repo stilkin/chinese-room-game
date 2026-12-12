@@ -22,7 +22,7 @@ The clone AI does not use neural networks, minimax, or any traditional game AI. 
 
 4. **Play the best-weighted move** from the most similar historical state.
 
-5. **Narrate the decision** to the player: "Playing a move I saw in game #5", "I've seen this before and it didn't end well — trying something different", "I don't know what to do, playing star-point."
+5. **Narrate the decision** to the player: "this looks like a past game of yours — going with what worked", "i've seen positions like this in 3 past games — going with the best outcome", "i've never seen anything like this — going with goStarPoints".
 
 ### Key Properties
 
@@ -64,7 +64,7 @@ Negative values represent the opponent's pieces. The high king value ensures kin
 
 ## Similarity Search: Board States as Images
 
-Board states are treated as tiny grayscale images. Each piece's value is **diffused** — spread across the board according to the game's movement rules — and the resulting influence map is quantized to one signed byte per cell (Int8). Matching is L1 distance over those quantized images, with a per-game candidate prefilter (e.g. ply window for Connect Four, total-material window for Go) to trim the search space before distance compute.
+Board states are treated as tiny grayscale images. Each piece's value is **diffused** — spread across the board according to the game's movement rules — and the resulting influence map is quantized to one signed byte per cell (Int8). Matching is L1 distance over those quantized images, with a per-game candidate prefilter (a ply window: ±2 for Connect Four, ±4 for Go) to trim the search space before distance compute.
 
 A separate exact-hash layer was considered (Zobrist) and rejected: at our scale, single-pass L1 over Int8 vectors is microseconds and the prefilter already does the broad cut. Two representations per row was more storage and code for no measurable benefit.
 
@@ -74,8 +74,8 @@ Before computing similarity, board states are **diffused** — each piece's valu
 
 #### Diffusion Kernels Per Game
 
-- **Go:** Spatial diffusion in all eight directions, attenuating with distance, blocked by opponent stones. Approximates influence/territory — the same concept a human reads off the board when judging "whose area is this?"
-- **Connect Four:** Each piece radiates along the four winning directions (horizontal, vertical, two diagonals) for ~3 squares. This captures connection potential.
+- **Go:** Orthogonal-only diffusion (4-neighbour), 2 steps at attenuation 0.5, not blocked by stones. Diagonals are deliberately excluded — Go groups connect orthogonally, so diagonal influence would over-claim corners. Approximates influence/territory — the same concept a human reads off the board when judging "whose area is this?"
+- **Connect Four:** Each piece radiates along the four winning directions (horizontal, vertical, two diagonals), 2 steps at attenuation 0.5 (influence reaches 2 cells out). This captures connection potential.
 - **Chess:** Each piece radiates along its legal move paths (rook along rank/file, bishop along diagonals, knight to L-shaped squares, etc.). Stopped by obstacles (other pieces) on the first diffusion step. Subsequent steps are less strict about obstruction since multiple pieces will have moved.
 - **Othello:** Diffusion along eight directions, stopped at own pieces or empty squares (flanking lines).
 
@@ -98,7 +98,7 @@ The storage convention is **per-game winner-POV** at write time:
 
 At every move decision, the brain:
 
-1. Runs **four queries** (perspective × mirror) against the stored rows. Per-game `CandidateFilter` trims candidates by, e.g., ply window for Connect Four or total-material window for Go, widening adaptively if too few survive.
+1. Runs **four queries** (perspective × mirror) against the stored rows. Per-game `CandidateFilter` trims candidates by ply window (±2 for Connect Four, ±4 for Go), widening (window ×2, up to 8 rounds) when fewer than 5 candidates survive. Pass-move rows are excluded from the pool — their boards are byte-equal to the previous state, so they teach nothing positionally.
 2. Ranks survivors by L1 distance over the quantized diffused images; caps at top-K per query (K=20). Candidates beyond a per-game L1 ceiling are dropped.
 3. Outcome filter: keeps `outcome=+1` rows from the perspective-flipped queries (own past wins) and `outcome=-1` rows from the unflipped queries (own past losses); discards cross-side rows.
 4. Accumulates `weight × candidate.diffusedImage` (mirrored if from a mirror query) into a single signed heatmap, with `weight = 1/(1 + movesToEnd) × 1/(1 + l1Distance)`. Weights are always positive — the candidate image's natural sign carries the win/loss lesson.
@@ -142,25 +142,25 @@ The fallback fires when the clone has no relevant data, when retrieval returns n
 
 ### Only Losing Data Available
 
-Three strategies, composable:
+Two mechanisms are implemented:
 
-1. **Inversion (primary):** Flip the board and use the opponent's winning moves from games the player lost. "Playing a move that was used against you in game #12." This is handled automatically by the canonicalization — every game generates data for both sides.
+1. **Inversion (primary):** Flip the board and use the opponent's winning moves from games the player lost. This falls out of the canonicalization for free — the perspective-flipped queries retrieve rows where the `+1` mover won, i.e. the opponent's winning positions from games the player lost.
 
-2. **Anti-imitation:** If all similar states led to losses, find the legal move that is *least represented* in the losing data. Explore what hasn't been tried. "Everything I've tried here went badly — trying something new."
+2. **All-losing guard → personality fallback:** After the heatmap picks a move, the brain re-checks that move's score. If it is `≤ 0` (everything the clone knows about this position is bad), the move is discarded and the configured personality plays instead (Star-point by default). Fades out naturally as data grows.
 
-3. **Conservative fallback:** When confidence is low (poor match quality or negative expected outcome), blend in the configured personality (Star-point by default). Fades out naturally as data grows.
+**Not implemented:** *anti-imitation* — picking the legal move least represented in the losing data. It remains an idea; today the all-losing case always defers to the personality.
 
 ---
 
 ## Clone Narration
 
-The clone always displays a one-liner explaining its reasoning. This is essential to the experience. Examples:
+The clone always displays a one-liner explaining its reasoning. This is essential to the experience. The strings actually emitted by `narration.dart` / `CloneBrain`:
 
-- "Playing a move from game #5 (won in 3 moves)"
-- "I've seen this 4 times before — going with what worked best"
-- "Playing a move that beat you in game #12"
-- "I've never seen anything like this — going with star-point"
-- "Everything I know about this position is bad — trying something different"
+- "this looks like a past game of yours — going with what worked" (single past game)
+- "i've seen positions like this in N past games — going with the best outcome" (N = **distinct games**, not stored rows — one 14-ply game can contribute 10+ candidates, and counting rows would read as a lie)
+- "i've never seen anything like this — going with \<fallback\>" (cold start / nothing past the L1 ceiling)
+- "everything i know about this position is bad — trying something different" (all-losing guard)
+- "I have nothing left worth playing." (opponent passed and the only positive move would fill the clone's own territory → pass)
 
 ---
 
@@ -190,7 +190,7 @@ One language across the entire stack. The game engine is written once as a share
 
 - Compiled to a native binary via `dart compile exe` — no runtime dependencies.
 - REST API for game log sync, clone-vs-clone match execution, leaderboard serving.
-- Database: SQLite, replicated off-box with Litestream. Schema kept portable so a later Postgres swap stays open if scale demands it.
+- Database: SQLite, with hourly `sqlite3 .backup` snapshots pulled off-box by rsync (see [BACKEND.md](BACKEND.md)). Schema kept portable so a later Postgres swap stays open if scale demands it.
 - Hosting: Oracle Cloud Always Free (`crg-oci-mini-3`, Ubuntu 24.04, ~954 MiB RAM). Caddy terminates TLS and reverse-proxies to the native binary.
 - Routing on `piying.pocito.fyi`: `/` = marketing landing, `/play` = Flutter Web client (`--base-href=/play/`), `/api/*` = the Dart binary.
 
@@ -232,20 +232,26 @@ chinese-room-game/                  # (Pi-Ying)
 │       │   │       ├── connect_four.dart   # Engine regression only (no UI)
 │       │   │       └── go.dart             # Rules, diffusion, filter, scorer, area-score
 │       │   └── game_engine.dart            # Public API barrel file
-│       ├── bin/
-│       │   └── go_personality_round_robin.dart   # Personality strength gate
+│       ├── bin/                                  # Benchmarks / self-play gates
+│       │   ├── go_personality_round_robin.dart   # Go personality strength gate
+│       │   ├── go_smoke_benchmark.dart           # Go end-to-end smoke benchmark
+│       │   ├── personality_round_robin.dart      # Connect Four personality gate
+│       │   └── self_play_benchmark.dart          # Retrieval / L1 tuning
 │       ├── test/
 │       └── pubspec.yaml
 │
 ├── apps/
 │   └── mobile/                     # Flutter mobile app (Android shipping)
-│       ├── lib/src/
-│       │   ├── screens/                    # start, game, post_game, settings
-│       │   ├── widgets/                    # go_board, area_history_strip, ...
-│       │   ├── state/game_notifier.dart    # ChangeNotifier game loop
-│       │   ├── db/database_service.dart    # sqflite, schema v6
-│       │   ├── theme.dart                  # Klee One + moonlit-goban palette
-│       │   └── main.dart                   # wires GoRules(size: 13)
+│       ├── lib/
+│       │   ├── main.dart                   # wires GoRules(size: 13) + routes
+│       │   └── src/
+│       │       ├── app_scope.dart          # InheritedNotifier over GameNotifier
+│       │       ├── screens/                # start, game, post_game, history, replay, settings
+│       │       ├── widgets/                # go_board, area_history_strip
+│       │       ├── state/                  # game_notifier, replay_controller
+│       │       ├── db/                     # database_service (schema v6), board_codec
+│       │       └── theme.dart              # Klee One + moonlit-goban palette
+│       ├── scripts/gen_icon.py             # Regenerates the 皮影 launcher icon
 │       └── pubspec.yaml                    # depends on game_engine
 │
 │   # apps/server/ (Dart Frog backend) and apps/play/ (Flutter Web client,
@@ -259,6 +265,8 @@ chinese-room-game/                  # (Pi-Ying)
 │   └── changes/                    # Active proposals + archive/
 │
 ├── docs/PROJECT.md                 # This file
+├── docs/BACKEND.md                 # Phase-3 backend design (not implemented)
+├── docs/database_schema.md         # Local SQLite schema (v6) + ER diagram
 ├── CLAUDE.md                       # Agent instructions
 └── pubspec.yaml                    # Workspace root (Dart pub workspaces)
 ```
@@ -276,7 +284,7 @@ class GameState {
   final int movePlayed;             // Row-major intersection index (Go), column (CF), or passMove sentinel
   final int ply;                    // Move number within the game
   final String gameId;
-  final int totalMaterial;          // Used by per-game CandidateFilter
+  final int totalMaterial;          // Stored per row; not read by any current filter
   final int materialBalance;
   // Backfilled on game end:
   final int? outcome;               // +1 = mover-of-this-row won, -1 = lost, 0 = draw
@@ -284,20 +292,25 @@ class GameState {
 }
 ```
 
-### Game (per completed game, schema v6)
+### Game (per game, `games` table, schema v6)
+
+There is no `Game` class in code — the row is read through the `RecentGame`
+typedef in `database_service.dart`. The persisted columns are:
 
 ```dart
-class Game {
-  final String gameId;
-  final String gameType;            // "go", "connect_four"
-  final int? outcome;               // +1 = player won, 0 = draw, -1 = player lost; null while in progress
-  final int totalMoves;
-  final DateTime startedAt;
-  final String fallbackStrategy;    // What personality was active for this game
-  final int? playerArea;            // Go: Chinese-style area for the player at game end (null on resign / pre-v6)
-  final int? cloneArea;             // Go: Chinese-style area for the clone at game end
-}
+// games table
+game_id      TEXT PRIMARY KEY   // microsecondsSinceEpoch as string
+started_at   INTEGER NOT NULL   // epoch milliseconds
+outcome      INTEGER            // +1 player won, 0 draw, -1 player lost; NULL while in progress
+total_moves  INTEGER            // ply count at game end; NULL while in progress
+player_area  INTEGER            // Go: Chinese-style area for the player (NULL on resign / pre-v6)
+clone_area   INTEGER            // Go: Chinese-style area for the clone (NULL on resign / pre-v6)
 ```
+
+There is **no** `game_type` or `fallback_strategy` column: the app ships a
+single game (Go 13×13) and the active personality is global, not per game.
+Full schema, indexes, conventions, and migration history:
+[database_schema.md](database_schema.md).
 
 ### CloneConfig
 
